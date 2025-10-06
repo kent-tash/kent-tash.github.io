@@ -1,0 +1,1298 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { Camera, User, FileText, LogOut, Plus, Trash2, Eye, Download, Upload, Printer, X } from 'lucide-react';
+
+export default function ReceiptScanner() {
+  const [currentUser, setCurrentUser] = useState(null);
+  const [users, setUsers] = useState([]);
+  const [receipts, setReceipts] = useState([]);
+  const [showUserForm, setShowUserForm] = useState(false);
+  const [showReceiptForm, setShowReceiptForm] = useState(false);
+  const [showQRScanner, setShowQRScanner] = useState(false);
+  const [showCamera, setShowCamera] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [qrUrl, setQrUrl] = useState('');
+  const [newUserName, setNewUserName] = useState('');
+  const videoRef = useRef(null);
+  const canvasRef = useRef(null);
+  const streamRef = useRef(null);
+  const scanningInterval = useRef(null);
+  const [isJsQRLoaded, setIsJsQRLoaded] = useState(false);
+
+  // Загрузка библиотеки jsQR
+  useEffect(() => {
+    const script = document.createElement('script');
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js';
+    script.async = true;
+    script.onload = () => {
+      console.log('jsQR загружен');
+      setIsJsQRLoaded(true);
+    };
+    script.onerror = () => {
+      console.error('Ошибка загрузки jsQR');
+    };
+    document.body.appendChild(script);
+    
+    return () => {
+      if (document.body.contains(script)) {
+        document.body.removeChild(script);
+      }
+    };
+  }, []);
+  const [scanning, setScanning] = useState(false);
+  const [selectedReceipt, setSelectedReceipt] = useState(null);
+  
+  // Форма для добавления чека вручную
+  const [manualReceipt, setManualReceipt] = useState({
+    date: '',
+    time: '',
+    company: '',
+    total: '',
+    vat: '',
+    tin: '',
+    terminalId: '',
+    screenshot: null
+  });
+
+  useEffect(() => {
+    const savedUsers = JSON.parse(localStorage.getItem('users') || '[]');
+    const savedReceipts = JSON.parse(localStorage.getItem('receipts') || '[]');
+    const savedCurrentUser = JSON.parse(localStorage.getItem('currentUser') || 'null');
+    
+    setUsers(savedUsers);
+    setReceipts(savedReceipts);
+    setCurrentUser(savedCurrentUser);
+  }, []);
+
+  const saveToStorage = (key, value) => {
+    localStorage.setItem(key, JSON.stringify(value));
+  };
+
+  const createUser = () => {
+    if (!newUserName.trim()) return;
+    
+    const newUser = {
+      id: Date.now(),
+      name: newUserName,
+      createdAt: new Date().toISOString()
+    };
+    
+    const updatedUsers = [...users, newUser];
+    setUsers(updatedUsers);
+    saveToStorage('users', updatedUsers);
+    setNewUserName('');
+    setShowUserForm(false);
+  };
+
+  const selectUser = (user) => {
+    setCurrentUser(user);
+    saveToStorage('currentUser', user);
+  };
+
+  const logout = () => {
+    setCurrentUser(null);
+    saveToStorage('currentUser', null);
+  };
+
+  const simulateScan = () => {
+    console.log('=== НАЧАЛО СКАНИРОВАНИЯ ===');
+    console.log('Браузер:', navigator.userAgent);
+    
+    // Проверяем поддержку
+    const hasGetUserMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+    console.log('getUserMedia поддерживается:', hasGetUserMedia);
+    
+    if (!hasGetUserMedia) {
+      alert('❌ Ваш браузер не поддерживает доступ к камере.\n\nПопробуйте:\n- Chrome\n- Samsung Internet (последняя версия)\n- Firefox');
+      return;
+    }
+    
+    setScanning(true);
+    setShowCamera(true);
+    console.log('Запрашиваем камеру...');
+    
+    // Упрощенные constraints для совместимости с Samsung Internet
+    const constraints = {
+      video: {
+        facingMode: 'environment'
+      },
+      audio: false
+    };
+    
+    navigator.mediaDevices.getUserMedia(constraints)
+      .then(stream => {
+        console.log('✅ Камера получена');
+        console.log('Stream tracks:', stream.getTracks());
+        
+        streamRef.current = stream;
+        
+        const video = videoRef.current;
+        if (!video) {
+          console.error('❌ Video ref отсутствует');
+          alert('Ошибка: Video element не найден');
+          stopCamera();
+          return;
+        }
+        
+        console.log('Устанавливаем srcObject...');
+        video.srcObject = stream;
+        video.setAttribute('playsinline', 'true');
+        video.setAttribute('webkit-playsinline', 'true');
+        
+        // Принудительный запуск
+        const playPromise = video.play();
+        
+        if (playPromise !== undefined) {
+          playPromise
+            .then(() => {
+              console.log('✅ Видео запущено');
+              setScanning(false);
+              
+              // Проверяем размеры видео
+              setTimeout(() => {
+                console.log('Размеры видео:', video.videoWidth, 'x', video.videoHeight);
+                if (video.videoWidth === 0) {
+                  alert('⚠️ Видео не инициализировано. Попробуйте еще раз.');
+                  stopCamera();
+                } else {
+                  startQRScanning();
+                }
+              }, 1500);
+            })
+            .catch(err => {
+              console.error('❌ Ошибка play():', err);
+              alert('Ошибка воспроизведения:\n' + err.message);
+              stopCamera();
+            });
+        }
+      })
+      .catch(err => {
+        console.error('❌ Ошибка getUserMedia:', err);
+        setScanning(false);
+        setShowCamera(false);
+        
+        let msg = '❌ Не удалось запустить камеру\n\n';
+        
+        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+          msg += '🔒 Доступ запрещен\n\n';
+          msg += 'Решение:\n';
+          msg += '1. Нажмите на значок замка в адресной строке\n';
+          msg += '2. Разрешите доступ к камере\n';
+          msg += '3. Перезагрузите страницу';
+        } else if (err.name === 'NotFoundError') {
+          msg += '📷 Камера не найдена';
+        } else if (err.name === 'NotReadableError' || err.name === 'AbortError') {
+          msg += '⚠️ Камера занята\n\nЗакройте другие приложения использующие камеру';
+        } else if (err.name === 'NotSupportedError' || err.name === 'TypeError') {
+          msg += '🌐 Требуется безопасное соединение\n\n';
+          msg += 'URL должен начинаться с https://';
+        } else if (err.name === 'OverconstrainedError') {
+          msg += '⚙️ Камера не поддерживает запрошенные параметры\n\nПопробуем другие настройки...';
+          // Повторная попытка с базовыми настройками
+          setTimeout(() => {
+            console.log('Повторная попытка с базовыми настройками...');
+            retryWithBasicConstraints();
+          }, 1000);
+          return;
+        } else {
+          msg += 'Ошибка: ' + err.name + '\n' + err.message;
+        }
+        
+        alert(msg);
+      });
+  };
+  
+  // Повторная попытка с минимальными настройками
+  const retryWithBasicConstraints = () => {
+    console.log('Попытка с базовыми constraints...');
+    setScanning(true);
+    setShowCamera(true);
+    
+    navigator.mediaDevices.getUserMedia({ video: true })
+      .then(stream => {
+        console.log('✅ Камера получена (базовые настройки)');
+        streamRef.current = stream;
+        const video = videoRef.current;
+        if (video) {
+          video.srcObject = stream;
+          video.play().then(() => {
+            setScanning(false);
+            setTimeout(() => startQRScanning(), 1500);
+          });
+        }
+      })
+      .catch(err => {
+        console.error('❌ И с базовыми настройками не удалось:', err);
+        alert('Камера недоступна даже с базовыми настройками.\n\nПопробуйте:\n1. Перезагрузить браузер\n2. Использовать Chrome');
+        setScanning(false);
+        setShowCamera(false);
+      });
+  };
+
+  // Остановка камеры
+  const stopCamera = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(track => track.stop());
+      streamRef.current = null;
+    }
+    if (scanningInterval.current) {
+      clearInterval(scanningInterval.current);
+      scanningInterval.current = null;
+    }
+    setShowCamera(false);
+    setScanning(false);
+  };
+
+  // Сканирование QR-кода с использованием jsQR
+  const startQRScanning = () => {
+    const canvas = canvasRef.current;
+    const video = videoRef.current;
+    
+    console.log('startQRScanning вызван');
+    console.log('Canvas:', canvas);
+    console.log('Video:', video);
+    console.log('jsQR доступен:', typeof jsQR !== 'undefined');
+    
+    if (!canvas || !video) {
+      console.error('Canvas или video не найдены');
+      return;
+    }
+    
+    const context = canvas.getContext('2d');
+    let animationId = null;
+    
+    const scan = () => {
+      if (!showCamera || !streamRef.current) {
+        console.log('Сканирование остановлено');
+        return;
+      }
+      
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        try {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          
+          if (canvas.width > 0 && canvas.height > 0) {
+            context.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+            
+            // Используем jsQR для распознавания
+            if (typeof jsQR !== 'undefined') {
+              const code = jsQR(imageData.data, imageData.width, imageData.height, {
+                inversionAttempts: "dontInvert",
+              });
+              
+              if (code && code.data) {
+                console.log('QR-код распознан:', code.data);
+                cancelAnimationFrame(animationId);
+                handleQRDetected(code.data);
+                return;
+              }
+            }
+          }
+        } catch (err) {
+          console.error('Ошибка при сканировании:', err);
+        }
+      }
+      
+      animationId = requestAnimationFrame(scan);
+    };
+    
+    scan();
+  };
+
+  // Сканирование из загруженного изображения
+  const scanFromImage = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    
+    console.log('Загружено изображение:', file.name);
+    const reader = new FileReader();
+    
+    reader.onload = (event) => {
+      const img = new Image();
+      img.onload = () => {
+        console.log('Изображение загружено:', img.width, 'x', img.height);
+        
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        
+        const context = canvas.getContext('2d');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        context.drawImage(img, 0, 0);
+        
+        const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+        
+        if (typeof jsQR !== 'undefined') {
+          const code = jsQR(imageData.data, imageData.width, imageData.height);
+          
+          if (code && code.data) {
+            console.log('✅ QR найден:', code.data);
+            setQrUrl(code.data);
+            setShowQRScanner(true);
+            
+            if ('vibrate' in navigator) {
+              navigator.vibrate(200);
+            }
+          } else {
+            alert('❌ QR-код не найден на изображении.\n\nУбедитесь что:\n- QR-код четко виден\n- Изображение не размыто\n- Достаточное освещение');
+          }
+        } else {
+          alert('⚠️ Библиотека распознавания еще загружается.\nПопробуйте через пару секунд.');
+        }
+      };
+      img.src = event.target.result;
+    };
+    
+    reader.readAsDataURL(file);
+  };
+
+  const handleQRDetected = (url) => {
+    stopCamera();
+    setQrUrl(url);
+    setShowQRScanner(true);
+    setScanning(false);
+    
+    // Вибрация при успешном сканировании
+    if ('vibrate' in navigator) {
+      navigator.vibrate(200);
+    }
+  };
+
+  // Сохранение чека после просмотра электронной версии
+  const saveScannedReceipt = (receiptData) => {
+    const newReceipt = {
+      id: Date.now(),
+      userId: currentUser.id,
+      userName: currentUser.name,
+      ...receiptData,
+      qrUrl: qrUrl,
+      scannedAt: new Date().toISOString()
+    };
+    
+    const updatedReceipts = [...receipts, newReceipt];
+    setReceipts(updatedReceipts);
+    saveToStorage('receipts', updatedReceipts);
+    setShowQRScanner(false);
+    setQrUrl('');
+    alert('✅ Чек успешно сохранен!');
+  };
+
+  // Автозаполнение из примера (имитация парсинга страницы)
+  const parseReceiptFromDemo = () => {
+    const mockReceipts = [
+      {
+        company: 'MAKRO SAVDO',
+        total: '53540.92',
+        vat: '5736.52',
+        date: '2025-09-30',
+        time: '13:34:51',
+        tin: '301830',
+        terminalId: '536012488235'
+      },
+      {
+        company: 'SHAKTI COMPANY',
+        total: '59000',
+        vat: '8854',
+        date: '2024-10-01',
+        time: '14:30',
+        tin: '041119497025',
+        terminalId: 'YZ23100801'
+      }
+    ];
+    return mockReceipts[Math.floor(Math.random() * mockReceipts.length)];
+  };
+
+  const addManualReceipt = () => {
+    if (!manualReceipt.date || !manualReceipt.company || !manualReceipt.total) {
+      alert('Заполните обязательные поля');
+      return;
+    }
+
+    const newReceipt = {
+      id: Date.now(),
+      userId: currentUser.id,
+      userName: currentUser.name,
+      ...manualReceipt,
+      scannedAt: new Date().toISOString()
+    };
+
+    const updatedReceipts = [...receipts, newReceipt];
+    setReceipts(updatedReceipts);
+    saveToStorage('receipts', updatedReceipts);
+    
+    setManualReceipt({ date: '', time: '', company: '', total: '', vat: '', tin: '', terminalId: '', screenshot: null });
+    setShowReceiptForm(false);
+    alert('✅ Чек успешно добавлен!');
+  };
+
+  const deleteReceipt = (id) => {
+    if (confirm('Удалить этот чек?')) {
+      const updatedReceipts = receipts.filter(r => r.id !== id);
+      setReceipts(updatedReceipts);
+      saveToStorage('receipts', updatedReceipts);
+    }
+  };
+
+  const userReceipts = receipts.filter(r => r.userId === currentUser?.id);
+
+  // Экспорт в Excel
+  const exportToExcel = () => {
+    if (userReceipts.length === 0) {
+      alert('Нет чеков для экспорта');
+      return;
+    }
+
+    let csvContent = '\uFEFF'; // BOM для корректной кодировки UTF-8
+    
+    // Заголовок с именем пользователя
+    csvContent += `Пользователь:,${currentUser.name}\n`;
+    csvContent += `Дата экспорта:,${new Date().toLocaleString('ru-RU')}\n`;
+    csvContent += `Всего чеков:,${userReceipts.length}\n`;
+    csvContent += `\n`;
+    
+    // Заголовки таблицы
+    csvContent += 'Дата,Время,Организация,ИНН,Итоговая сумма (сум),НДС (сум),ID терминала\n';
+    
+    // Данные
+    userReceipts.forEach(receipt => {
+      csvContent += `${receipt.date},${receipt.time},${receipt.company},${receipt.tin || ''},${receipt.total},${receipt.vat || ''},${receipt.terminalId || ''}\n`;
+    });
+    
+    // Итоги
+    csvContent += `\n`;
+    csvContent += `Итого:,,,,${userReceipts.reduce((sum, r) => sum + Number(r.total || 0), 0)},${userReceipts.reduce((sum, r) => sum + Number(r.vat || 0), 0)}\n`;
+
+    // Скачивание файла
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.setAttribute('href', url);
+    link.setAttribute('download', `Чеки_${currentUser.name}_${new Date().toISOString().split('T')[0]}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  // Обработка загрузки скриншота
+  const handleScreenshotUpload = (e) => {
+    const file = e.target.files[0];
+    if (file && file.type.startsWith('image/')) {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        setManualReceipt({...manualReceipt, screenshot: reader.result});
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  // Печать чека
+  const printReceipt = (receipt) => {
+    const printWindow = window.open('', '', 'width=800,height=600');
+    printWindow.document.write(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Чек - ${receipt.company}</title>
+        <style>
+          body {
+            font-family: Arial, sans-serif;
+            padding: 20px;
+            max-width: 800px;
+            margin: 0 auto;
+          }
+          .header {
+            text-align: center;
+            border-bottom: 2px solid #333;
+            padding-bottom: 20px;
+            margin-bottom: 20px;
+          }
+          .info-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 10px 0;
+            border-bottom: 1px solid #eee;
+          }
+          .info-label {
+            font-weight: bold;
+            color: #666;
+          }
+          .info-value {
+            text-align: right;
+          }
+          .total {
+            background: #f0f0f0;
+            padding: 15px;
+            margin-top: 20px;
+            font-size: 18px;
+            font-weight: bold;
+          }
+          .screenshot {
+            margin-top: 20px;
+            text-align: center;
+          }
+          .screenshot img {
+            max-width: 100%;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+          }
+          @media print {
+            body { padding: 0; }
+          }
+        </style>
+      </head>
+      <body>
+        <div class="header">
+          <h1>Фискальный чек</h1>
+          <p>Пользователь: ${receipt.userName}</p>
+        </div>
+        
+        <div class="info-row">
+          <span class="info-label">Организация:</span>
+          <span class="info-value">${receipt.company}</span>
+        </div>
+        
+        <div class="info-row">
+          <span class="info-label">Дата:</span>
+          <span class="info-value">${receipt.date}</span>
+        </div>
+        
+        <div class="info-row">
+          <span class="info-label">Время:</span>
+          <span class="info-value">${receipt.time}</span>
+        </div>
+        
+        ${receipt.tin ? `
+        <div class="info-row">
+          <span class="info-label">ИНН:</span>
+          <span class="info-value">${receipt.tin}</span>
+        </div>
+        ` : ''}
+        
+        ${receipt.terminalId ? `
+        <div class="info-row">
+          <span class="info-label">ID терминала:</span>
+          <span class="info-value">${receipt.terminalId}</span>
+        </div>
+        ` : ''}
+        
+        <div class="info-row">
+          <span class="info-label">НДС (QQS):</span>
+          <span class="info-value">${Number(receipt.vat || 0).toLocaleString()} сум</span>
+        </div>
+        
+        <div class="total">
+          <div class="info-row" style="border: none;">
+            <span>Итоговая сумма:</span>
+            <span>${Number(receipt.total).toLocaleString()} сум</span>
+          </div>
+        </div>
+        
+        ${receipt.screenshot ? `
+        <div class="screenshot">
+          <h3>Скриншот чека</h3>
+          <img src="${receipt.screenshot}" alt="Скриншот чека" />
+        </div>
+        ` : ''}
+      </body>
+      </html>
+    `);
+    printWindow.document.close();
+    printWindow.print();
+  };
+
+  // Экран выбора пользователя
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-4">
+        <div className="max-w-md mx-auto mt-12">
+          <div className="bg-white rounded-2xl shadow-xl p-6">
+            <div className="text-center mb-6">
+              <div className="bg-indigo-100 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-4">
+                <User className="w-10 h-10 text-indigo-600" />
+              </div>
+              <h1 className="text-2xl font-bold text-gray-800">Сканер чеков</h1>
+              <p className="text-gray-600 mt-2">Выберите пользователя</p>
+            </div>
+
+            <div className="space-y-3">
+              {users.map(user => (
+                <button
+                  key={user.id}
+                  onClick={() => selectUser(user)}
+                  className="w-full p-4 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition flex items-center justify-between"
+                >
+                  <span className="font-medium text-gray-800">{user.name}</span>
+                  <User className="w-5 h-5 text-indigo-600" />
+                </button>
+              ))}
+            </div>
+
+            {showUserForm ? (
+              <div className="mt-6 space-y-3">
+                <input
+                  type="text"
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                  placeholder="Имя пользователя"
+                  className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+                />
+                <div className="flex gap-2">
+                  <button
+                    onClick={createUser}
+                    className="flex-1 bg-indigo-600 text-white py-3 rounded-xl font-medium hover:bg-indigo-700 transition"
+                  >
+                    Создать
+                  </button>
+                  <button
+                    onClick={() => setShowUserForm(false)}
+                    className="flex-1 bg-gray-200 text-gray-700 py-3 rounded-xl font-medium hover:bg-gray-300 transition"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                onClick={() => setShowUserForm(true)}
+                className="w-full mt-6 bg-indigo-600 text-white py-3 rounded-xl font-medium hover:bg-indigo-700 transition flex items-center justify-center gap-2"
+              >
+                <Plus className="w-5 h-5" />
+                Добавить пользователя
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Основной экран приложения
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-4">
+      <div className="max-w-4xl mx-auto">
+        {/* Шапка */}
+        <div className="bg-white rounded-2xl shadow-lg p-4 mb-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="bg-indigo-100 p-2 rounded-full">
+                <User className="w-6 h-6 text-indigo-600" />
+              </div>
+              <div>
+                <p className="text-sm text-gray-600">Пользователь</p>
+                <p className="font-bold text-gray-800">{currentUser.name}</p>
+              </div>
+            </div>
+            <button
+              onClick={logout}
+              className="bg-red-50 text-red-600 px-4 py-2 rounded-xl hover:bg-red-100 transition flex items-center gap-2"
+            >
+              <LogOut className="w-4 h-4" />
+              Выйти
+            </button>
+          </div>
+        </div>
+
+        {/* Кнопки сканирования и экспорта */}
+        <div className="grid grid-cols-2 gap-3 mb-4">
+          <button
+            onClick={simulateScan}
+            disabled={scanning}
+            className="bg-gradient-to-r from-indigo-600 to-blue-600 text-white p-6 rounded-2xl shadow-lg hover:shadow-xl transition disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Camera className="w-8 h-8 mx-auto mb-2" />
+            <p className="font-bold">
+              {scanning ? 'Открытие камеры...' : 'Сканировать QR'}
+            </p>
+          </button>
+          
+          <button
+            onClick={() => setShowReceiptForm(true)}
+            className="bg-gradient-to-r from-green-600 to-emerald-600 text-white p-6 rounded-2xl shadow-lg hover:shadow-xl transition"
+          >
+            <Plus className="w-8 h-8 mx-auto mb-2" />
+            <p className="font-bold">Добавить вручную</p>
+          </button>
+        </div>
+
+        {/* Альтернативный метод - загрузка фото QR */}
+        <div className="mb-4 bg-blue-50 border-2 border-blue-200 rounded-xl p-4">
+          <p className="text-sm text-blue-800 mb-2 font-semibold">📸 Альтернативный способ</p>
+          <label className="block">
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={scanFromImage}
+              className="hidden"
+            />
+            <div className="w-full bg-blue-600 text-white py-3 rounded-lg hover:bg-blue-700 transition text-center font-medium cursor-pointer">
+              Сфотографировать QR-код
+            </div>
+          </label>
+          <p className="text-xs text-blue-700 mt-2">
+            💡 Откроется камера для фото, затем QR распознается автоматически
+          </p>
+        </div>
+
+        {/* Диагностическая кнопка */}
+        <div className="mb-4 bg-yellow-50 border-2 border-yellow-200 rounded-xl p-4">
+          <p className="text-sm text-yellow-800 mb-2 font-semibold">🔧 Диагностика</p>
+          <button
+            onClick={() => {
+              console.clear();
+              console.log('=== ДИАГНОСТИКА ===');
+              console.log('Браузер:', navigator.userAgent);
+              console.log('Protocol:', window.location.protocol);
+              console.log('mediaDevices:', !!navigator.mediaDevices);
+              console.log('getUserMedia:', !!navigator.mediaDevices?.getUserMedia);
+              console.log('jsQR загружен:', typeof jsQR !== 'undefined');
+              
+              let info = 'Диагностика:\n\n';
+              info += '📱 Браузер: ' + (navigator.userAgent.includes('SamsungBrowser') ? 'Samsung Internet' : 'Другой') + '\n';
+              info += '🔒 Protocol: ' + window.location.protocol + '\n';
+              info += '📹 Camera API: ' + (navigator.mediaDevices ? '✅' : '❌') + '\n';
+              info += '🔍 jsQR: ' + (typeof jsQR !== 'undefined' ? '✅' : '⏳ загружается') + '\n\n';
+              info += 'Подробности в консоли (F12)';
+              
+              alert(info);
+            }}
+            className="w-full bg-yellow-600 text-white py-2 rounded-lg hover:bg-yellow-700 transition text-sm font-medium"
+          >
+            Проверить систему
+          </button>
+        </div>
+
+        {/* Кнопка экспорта */}
+        <button
+          onClick={exportToExcel}
+          disabled={userReceipts.length === 0}
+          className="w-full bg-gradient-to-r from-purple-600 to-pink-600 text-white p-4 rounded-2xl shadow-lg hover:shadow-xl transition disabled:opacity-50 disabled:cursor-not-allowed mb-4 flex items-center justify-center gap-2"
+        >
+          <Download className="w-6 h-6" />
+          <span className="font-bold">Экспортировать в Excel ({userReceipts.length} чеков)</span>
+        </button>
+
+        {/* Форма добавления чека вручную */}
+        {showReceiptForm && (
+          <div className="bg-white rounded-2xl shadow-lg p-6 mb-4">
+            <h3 className="text-lg font-bold mb-4 text-gray-800">Добавить чек вручную</h3>
+            <div className="space-y-3">
+              <input
+                type="date"
+                value={manualReceipt.date}
+                onChange={(e) => setManualReceipt({...manualReceipt, date: e.target.value})}
+                className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+              />
+              <input
+                type="time"
+                value={manualReceipt.time}
+                onChange={(e) => setManualReceipt({...manualReceipt, time: e.target.value})}
+                className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+              />
+              <input
+                type="text"
+                placeholder="Наименование организации"
+                value={manualReceipt.company}
+                onChange={(e) => setManualReceipt({...manualReceipt, company: e.target.value})}
+                className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+              />
+              <input
+                type="number"
+                placeholder="Итоговая цена (сум)"
+                value={manualReceipt.total}
+                onChange={(e) => setManualReceipt({...manualReceipt, total: e.target.value})}
+                className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+              />
+              <input
+                type="number"
+                placeholder="НДС (QQS)"
+                value={manualReceipt.vat}
+                onChange={(e) => setManualReceipt({...manualReceipt, vat: e.target.value})}
+                className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+              />
+              <input
+                type="text"
+                placeholder="ИНН организации (опционально)"
+                value={manualReceipt.tin}
+                onChange={(e) => setManualReceipt({...manualReceipt, tin: e.target.value})}
+                className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+              />
+              <input
+                type="text"
+                placeholder="ID терминала (опционально)"
+                value={manualReceipt.terminalId}
+                onChange={(e) => setManualReceipt({...manualReceipt, terminalId: e.target.value})}
+                className="w-full p-3 border-2 border-gray-200 rounded-xl focus:border-indigo-500 outline-none"
+              />
+              
+              {/* Загрузка скриншота */}
+              <div className="border-2 border-dashed border-gray-300 rounded-xl p-4 text-center">
+                <Upload className="w-8 h-8 mx-auto mb-2 text-gray-400" />
+                <label className="cursor-pointer">
+                  <span className="text-sm text-gray-600">Загрузить скриншот чека</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleScreenshotUpload}
+                    className="hidden"
+                  />
+                </label>
+                {manualReceipt.screenshot && (
+                  <div className="mt-3">
+                    <img 
+                      src={manualReceipt.screenshot} 
+                      alt="Скриншот чека" 
+                      className="max-h-40 mx-auto rounded-lg border border-gray-200"
+                    />
+                    <button
+                      onClick={() => setManualReceipt({...manualReceipt, screenshot: null})}
+                      className="text-xs text-red-600 mt-2 hover:underline"
+                    >
+                      Удалить
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={addManualReceipt}
+                  className="flex-1 bg-green-600 text-white py-3 rounded-xl font-medium hover:bg-green-700 transition"
+                >
+                  Добавить
+                </button>
+                <button
+                  onClick={() => setShowReceiptForm(false)}
+                  className="flex-1 bg-gray-200 text-gray-700 py-3 rounded-xl font-medium hover:bg-gray-300 transition"
+                >
+                  Отмена
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Статистика */}
+        <div className="bg-white rounded-2xl shadow-lg p-6 mb-4">
+          <h3 className="text-lg font-bold mb-3 text-gray-800 flex items-center gap-2">
+            <FileText className="w-5 h-5 text-indigo-600" />
+            Статистика
+          </h3>
+          <div className="grid grid-cols-3 gap-4">
+            <div className="text-center">
+              <p className="text-2xl font-bold text-indigo-600">{userReceipts.length}</p>
+              <p className="text-sm text-gray-600">Чеков</p>
+            </div>
+            <div className="text-center">
+              <p className="text-2xl font-bold text-green-600">
+                {userReceipts.reduce((sum, r) => sum + Number(r.total || 0), 0).toLocaleString()}
+              </p>
+              <p className="text-sm text-gray-600">Всего сум</p>
+            </div>
+            <div className="text-center">
+              <p className="text-2xl font-bold text-blue-600">
+                {userReceipts.reduce((sum, r) => sum + Number(r.vat || 0), 0).toLocaleString()}
+              </p>
+              <p className="text-sm text-gray-600">НДС сум</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Таблица чеков */}
+        <div className="bg-white rounded-2xl shadow-lg overflow-hidden">
+          <div className="p-4 bg-indigo-50 border-b border-indigo-100">
+            <h3 className="text-lg font-bold text-gray-800">Список чеков</h3>
+          </div>
+          
+          {userReceipts.length === 0 ? (
+            <div className="p-12 text-center text-gray-500">
+              <FileText className="w-16 h-16 mx-auto mb-4 text-gray-300" />
+              <p className="text-lg">Чеков пока нет</p>
+              <p className="text-sm">Отсканируйте QR-код чека</p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Дата и время</th>
+                    <th className="px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase">Организация</th>
+                    <th className="px-4 py-3 text-right text-xs font-semibold text-gray-600 uppercase">Сумма</th>
+                    <th className="px-4 py-3 text-right text-xs font-semibold text-gray-600 uppercase">НДС</th>
+                    <th className="px-4 py-3 text-center text-xs font-semibold text-gray-600 uppercase">Действия</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-200">
+                  {userReceipts.map(receipt => (
+                    <tr key={receipt.id} className="hover:bg-gray-50 transition">
+                      <td className="px-4 py-3 text-sm text-gray-800">
+                        {receipt.date}<br/>
+                        <span className="text-gray-500">{receipt.time}</span>
+                      </td>
+                      <td className="px-4 py-3 text-sm font-medium text-gray-800">
+                        {receipt.company}
+                        {receipt.tin && (
+                          <div className="text-xs text-gray-500 mt-1">ИНН: {receipt.tin}</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-sm text-right font-semibold text-gray-800">
+                        {Number(receipt.total).toLocaleString()} сум
+                      </td>
+                      <td className="px-4 py-3 text-sm text-right font-semibold text-blue-600">
+                        {Number(receipt.vat || 0).toLocaleString()} сум
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        <div className="flex gap-2 justify-center">
+                          <button
+                            onClick={() => setSelectedReceipt(receipt)}
+                            className="text-indigo-600 hover:text-indigo-800 transition"
+                            title="Подробнее"
+                          >
+                            <Eye className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => printReceipt(receipt)}
+                            className="text-green-600 hover:text-green-800 transition"
+                            title="Печать"
+                          >
+                            <Printer className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => deleteReceipt(receipt.id)}
+                            className="text-red-600 hover:text-red-800 transition"
+                            title="Удалить"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Камера для сканирования QR */}
+        {showCamera && (
+          <div className="fixed inset-0 bg-black z-50 flex flex-col">
+            <div className="absolute top-0 left-0 right-0 p-4 bg-gradient-to-b from-black to-transparent z-10">
+              <div className="flex items-center justify-between text-white">
+                <div>
+                  <h3 className="text-lg font-bold">Сканирование QR-кода</h3>
+                  {!isJsQRLoaded && <p className="text-xs text-yellow-400">Загрузка библиотеки...</p>}
+                  {isJsQRLoaded && <p className="text-xs text-green-400">✓ Готово к сканированию</p>}
+                </div>
+                <button
+                  onClick={stopCamera}
+                  className="bg-red-600 p-2 rounded-full hover:bg-red-700 transition"
+                >
+                  <X className="w-6 h-6" />
+                </button>
+              </div>
+              {cameraError && (
+                <div className="mt-2 bg-red-600 text-white text-sm p-2 rounded">
+                  {cameraError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 relative bg-gray-900">
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className="absolute inset-0 w-full h-full object-cover"
+              />
+              
+              {/* Индикатор загрузки */}
+              {scanning && (
+                <div className="absolute inset-0 flex items-center justify-center bg-black bg-opacity-70">
+                  <div className="text-center">
+                    <div className="inline-block animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-white mb-4"></div>
+                    <p className="text-white text-lg font-semibold">Запуск камеры...</p>
+                    <p className="text-gray-400 text-sm mt-2">Разрешите доступ к камере</p>
+                  </div>
+                </div>
+              )}
+              
+              {/* Визуальная рамка для наведения */}
+              {!scanning && (
+                <div className="absolute inset-0 flex items-center justify-center">
+                  {/* Затемнение вокруг рамки */}
+                  <div className="absolute inset-0 bg-black opacity-40"></div>
+                  
+                  <div className="relative w-72 h-72 z-10">
+                    {/* Прозрачная область внутри */}
+                    <div className="absolute inset-0 bg-transparent border-4 border-white rounded-2xl"></div>
+                    
+                    {/* Углы рамки */}
+                    <div className="absolute -top-1 -left-1 w-16 h-16 border-t-4 border-l-4 border-green-400 rounded-tl-2xl animate-pulse"></div>
+                    <div className="absolute -top-1 -right-1 w-16 h-16 border-t-4 border-r-4 border-green-400 rounded-tr-2xl animate-pulse"></div>
+                    <div className="absolute -bottom-1 -left-1 w-16 h-16 border-b-4 border-l-4 border-green-400 rounded-bl-2xl animate-pulse"></div>
+                    <div className="absolute -bottom-1 -right-1 w-16 h-16 border-b-4 border-r-4 border-green-400 rounded-br-2xl animate-pulse"></div>
+                    
+                    {/* Сканирующая линия */}
+                    <div className="absolute inset-0 overflow-hidden rounded-2xl">
+                      <div className="absolute w-full h-1 bg-green-400 shadow-lg shadow-green-400 animate-scan"></div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <canvas ref={canvasRef} className="hidden" />
+            </div>
+
+            <div className="absolute bottom-0 left-0 right-0 p-6 bg-gradient-to-t from-black via-black to-transparent">
+              <div className="text-center mb-4">
+                <p className="text-white text-base font-semibold mb-1">
+                  📱 Наведите камеру на QR-код
+                </p>
+                {!scanning && (
+                  <p className="text-green-400 text-sm">
+                    ✓ Камера активна • Автоматическое распознавание
+                  </p>
+                )}
+              </div>
+              <button
+                onClick={stopCamera}
+                className="w-full bg-red-600 text-white py-4 rounded-xl font-bold hover:bg-red-700 transition text-lg"
+              >
+                Отмена
+              </button>
+            </div>
+            
+            <style>{`
+              @keyframes scan {
+                0% { top: 0%; }
+                50% { top: 100%; }
+                100% { top: 0%; }
+              }
+              .animate-scan {
+                animation: scan 2s ease-in-out infinite;
+              }
+            `}</style>
+          </div>
+        )}
+
+        {/* Модальное окно с деталями чека */}
+        {selectedReceipt && (
+          <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-center justify-between mb-6">
+                <h3 className="text-xl font-bold text-gray-800">Детали чека</h3>
+                <button
+                  onClick={() => setSelectedReceipt(null)}
+                  className="text-gray-400 hover:text-gray-600 transition"
+                >
+                  <span className="text-2xl">&times;</span>
+                </button>
+              </div>
+              
+              <div className="space-y-4">
+                <div className="bg-indigo-50 p-4 rounded-xl">
+                  <p className="text-sm text-gray-600 mb-1">Организация</p>
+                  <p className="font-bold text-gray-800">{selectedReceipt.company}</p>
+                </div>
+                
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="bg-gray-50 p-3 rounded-xl">
+                    <p className="text-xs text-gray-600 mb-1">Дата</p>
+                    <p className="font-semibold text-gray-800">{selectedReceipt.date}</p>
+                  </div>
+                  <div className="bg-gray-50 p-3 rounded-xl">
+                    <p className="text-xs text-gray-600 mb-1">Время</p>
+                    <p className="font-semibold text-gray-800">{selectedReceipt.time}</p>
+                  </div>
+                </div>
+
+                <div className="bg-green-50 p-4 rounded-xl">
+                  <p className="text-sm text-gray-600 mb-1">Итоговая сумма</p>
+                  <p className="text-2xl font-bold text-green-700">
+                    {Number(selectedReceipt.total).toLocaleString()} сум
+                  </p>
+                </div>
+
+                <div className="bg-blue-50 p-4 rounded-xl">
+                  <p className="text-sm text-gray-600 mb-1">НДС (QQS)</p>
+                  <p className="text-xl font-bold text-blue-700">
+                    {Number(selectedReceipt.vat || 0).toLocaleString()} сум
+                  </p>
+                </div>
+
+                {selectedReceipt.tin && (
+                  <div className="bg-gray-50 p-3 rounded-xl">
+                    <p className="text-xs text-gray-600 mb-1">ИНН</p>
+                    <p className="font-mono text-sm text-gray-800">{selectedReceipt.tin}</p>
+                  </div>
+                )}
+
+                {selectedReceipt.terminalId && (
+                  <div className="bg-gray-50 p-3 rounded-xl">
+                    <p className="text-xs text-gray-600 mb-1">ID терминала</p>
+                    <p className="font-mono text-sm text-gray-800">{selectedReceipt.terminalId}</p>
+                  </div>
+                )}
+
+                {selectedReceipt.qrUrl && (
+                  <div className="bg-gray-50 p-3 rounded-xl">
+                    <p className="text-xs text-gray-600 mb-1">Ссылка на электронный чек</p>
+                    <a 
+                      href={selectedReceipt.qrUrl} 
+                      target="_blank" 
+                      rel="noopener noreferrer"
+                      className="text-sm text-indigo-600 hover:underline break-all"
+                    >
+                      {selectedReceipt.qrUrl}
+                    </a>
+                  </div>
+                )}
+
+                <div className="bg-gray-50 p-3 rounded-xl">
+                  <p className="text-xs text-gray-600 mb-1">Добавлен пользователем</p>
+                  <p className="text-sm font-medium text-gray-800">{selectedReceipt.userName}</p>
+                </div>
+
+                {selectedReceipt.screenshot && (
+                  <div className="bg-gray-50 p-3 rounded-xl">
+                    <p className="text-xs text-gray-600 mb-2">Скриншот чека</p>
+                    <img 
+                      src={selectedReceipt.screenshot} 
+                      alt="Скриншот чека" 
+                      className="w-full rounded-lg border border-gray-200"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex gap-2 mt-6">
+                <button
+                  onClick={() => printReceipt(selectedReceipt)}
+                  className="flex-1 bg-green-600 text-white py-3 rounded-xl font-medium hover:bg-green-700 transition flex items-center justify-center gap-2"
+                >
+                  <Printer className="w-5 h-5" />
+                  Печать
+                </button>
+                <button
+                  onClick={() => setSelectedReceipt(null)}
+                  className="flex-1 bg-indigo-600 text-white py-3 rounded-xl font-medium hover:bg-indigo-700 transition"
+                >
+                  Закрыть
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Модальное окно просмотра электронного чека */}
+        {showQRScanner && (
+          <div className="fixed inset-0 bg-black bg-opacity-90 flex items-center justify-center p-4 z-50">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl h-[90vh] flex flex-col">
+              <div className="p-4 border-b border-gray-200 flex items-center justify-between bg-indigo-600 text-white rounded-t-2xl">
+                <h3 className="text-lg font-bold">Электронный чек</h3>
+                <button
+                  onClick={() => {
+                    setShowQRScanner(false);
+                    setQrUrl('');
+                  }}
+                  className="text-white hover:text-gray-200 transition"
+                >
+                  <span className="text-2xl">&times;</span>
+                </button>
+              </div>
+              
+              <div className="flex-1 relative bg-gray-100">
+                {/* Имитация iframe с электронным чеком */}
+                <div className="absolute inset-0 flex items-center justify-center">
+                  <div className="bg-white p-8 rounded-xl shadow-lg max-w-md w-full mx-4">
+                    <div className="text-center border-b pb-4 mb-4">
+                      <h2 className="text-xl font-bold text-gray-800">ФИСКАЛЬНЫЙ ЧЕК</h2>
+                      <p className="text-sm text-gray-600 mt-1">my.soliq.uz</p>
+                    </div>
+                    
+                    <div className="space-y-3 text-sm">
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">Организация:</span>
+                        <span className="font-semibold">MAKRO SAVDO</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">ИНН:</span>
+                        <span className="font-mono">301830</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">Дата:</span>
+                        <span>30.09.2025</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">Время:</span>
+                        <span>13:34:51</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">ID терминала:</span>
+                        <span className="font-mono text-xs">536012488235</span>
+                      </div>
+                      
+                      <div className="border-t pt-3 mt-3">
+                        <div className="flex justify-between text-base">
+                          <span className="text-gray-600">НДС (QQS):</span>
+                          <span className="font-bold text-blue-600">5,736.52 сум</span>
+                        </div>
+                        <div className="flex justify-between text-lg mt-2">
+                          <span className="font-semibold">ИТОГО:</span>
+                          <span className="font-bold text-green-600">53,540.92 сум</span>
+                        </div>
+                      </div>
+                    </div>
+                    
+                    <div className="mt-6 p-3 bg-gray-50 rounded text-center">
+                      <p className="text-xs text-gray-500">
+                        Это демо-версия электронного чека
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                
+                {/* В реальном приложении здесь будет iframe */}
+                {/* <iframe 
+                  src={qrUrl} 
+                  className="w-full h-full"
+                  title="Электронный чек"
+                /> */}
+              </div>
+
+              <div className="p-4 border-t border-gray-200 bg-white rounded-b-2xl">
+                <div className="flex gap-3">
+                  <button
+                    onClick={() => {
+                      const data = parseReceiptFromDemo();
+                      saveScannedReceipt(data);
+                    }}
+                    className="flex-1 bg-green-600 text-white py-3 rounded-xl font-bold hover:bg-green-700 transition flex items-center justify-center gap-2"
+                  >
+                    <Download className="w-5 h-5" />
+                    Сохранить чек
+                  </button>
+                  <button
+                    onClick={() => {
+                      setShowQRScanner(false);
+                      setQrUrl('');
+                    }}
+                    className="px-6 bg-gray-200 text-gray-700 py-3 rounded-xl font-medium hover:bg-gray-300 transition"
+                  >
+                    Отмена
+                  </button>
+                </div>
+                <p className="text-xs text-gray-500 text-center mt-3">
+                  💡 В реальном приложении данные будут автоматически извлечены со страницы
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
